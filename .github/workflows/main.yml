@@ -1,17 +1,61 @@
 name: Keep Supabase Alive
 
+# O Supabase (plano gratuito) pausa o projeto após 7 dias sem atividade no banco.
+# Este workflow faz uma consulta REAL numa tabela todo dia, para o Postgres
+# registrar atividade. Se a consulta falhar, o workflow fica VERMELHO
+# (e o GitHub manda e-mail), em vez de fingir que deu certo.
+
 on:
   schedule:
-    - cron: '0 */120 * * *'
-  workflow_dispatch:
+    - cron: '17 9 * * *'   # todo dia às 09:17 UTC (06:17 em Brasília)
+  workflow_dispatch:        # permite rodar na mão em Actions > Run workflow
+
+permissions:
+  contents: read
+  actions: write            # necessário para o passo que reativa o próprio workflow
 
 jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping Supabase
+      - name: Checkout (só o arquivo do cliente Supabase)
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: src/integrations/supabase/client.ts
+          sparse-checkout-cone-mode: false
+
+      - name: Consultar o banco (SELECT real na tabela episodes)
         run: |
-          curl -s -o /dev/null -w "%{http_code}" \
-            -H "apikey: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}" \
-            "https://iqilwonehfptkqhlwkcf.supabase.co/rest/v1/" || true
-          echo "Supabase pinged!"
+          # URL e chave pública (anon/publishable) lidas do próprio site,
+          # assim nunca ficam desatualizadas nem dependem de secret.
+          FILE=src/integrations/supabase/client.ts
+          URL=$(grep -o 'SUPABASE_URL = "[^"]*' "$FILE" | cut -d'"' -f2)
+          KEY=$(grep -o 'SUPABASE_PUBLISHABLE_KEY = "[^"]*' "$FILE" | cut -d'"' -f2)
+          if [ -z "$URL" ] || [ -z "$KEY" ]; then
+            echo "::error::Não achei SUPABASE_URL / SUPABASE_PUBLISHABLE_KEY em $FILE"
+            exit 1
+          fi
+
+          for attempt in 1 2 3; do
+            STATUS=$(curl -sS -o body.json -w "%{http_code}" \
+              -H "apikey: $KEY" \
+              -H "Authorization: Bearer $KEY" \
+              "$URL/rest/v1/episodes?select=id&limit=1") || STATUS=000
+            echo "Tentativa $attempt: HTTP $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              echo "Banco respondeu: $(cat body.json)"
+              exit 0
+            fi
+            cat body.json 2>/dev/null; echo
+            sleep 30
+          done
+          echo "::error::O Supabase não respondeu à consulta (HTTP $STATUS). O projeto pode estar pausado — restaure em supabase.com/dashboard."
+          exit 1
+
+      - name: Impedir que o GitHub desligue este workflow
+        # O GitHub desativa workflows agendados em repositórios sem commits há 60 dias.
+        # Reativar o workflow via API zera esse contador.
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/main.yml/enable"
